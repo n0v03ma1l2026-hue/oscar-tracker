@@ -43,5 +43,63 @@ for f in movies:
  if f['id'] in unique:
   old=unique[f['id']];old['categories']=sorted(set(old['categories']+f['categories']));old['rank']=min(old['rank'],f['rank'])
  else: unique[f['id']]=f
-Path('site/movies.json').write_text(json.dumps({'updated':datetime.datetime.now(datetime.timezone.utc).isoformat(),'movies':list(unique.values()),'unmatched':unmatched,'source':SOURCE},ensure_ascii=False),encoding='utf-8')
+# Letterboxd: only matched Oscar movies are published.
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+PROFILE='https://letterboxd.com/allyson_aqui/'
+PUBLISHED='https://n0v03ma1l2026-hue.github.io/oscar-tracker/movies.json'
+seed=json.loads(os.environ['LETTERBOXD_HISTORY'])
+if not isinstance(seed,list): raise RuntimeError('LETTERBOXD_HISTORY deve conter a lista JSON fornecida.')
+seed_index={}
+for r in seed: seed_index.setdefault((norm(r['title']),str(r['year'])),[]).append(r)
+previous={}
+try:
+ response=s.get(PUBLISHED,params={'_':datetime.datetime.now().timestamp()},timeout=40)
+ if response.status_code!=404:
+  response.raise_for_status()
+  previous={int(m['id']):m['letterboxd'] for m in response.json()['movies'] if m.get('letterboxd')}
+except (requests.RequestException,ValueError,KeyError) as exc:
+ raise RuntimeError('Não foi possível recuperar a publicação anterior; evitando perder avaliações.') from exc
+rss_status='ok'; recent=[]
+def field(item,name):
+ return next((c.text for c in item if c.tag.split('}')[-1]==name),None)
+try:
+ root=ET.fromstring(get(PROFILE+'rss/').content)
+ if root.tag!='rss': raise ValueError('RSS inválido')
+ for item in root.findall('./channel/item'):
+  title=field(item,'filmTitle'); year=field(item,'filmYear')
+  if not title or not year: continue
+  try: stamp=parsedate_to_datetime(field(item,'pubDate')).timestamp()
+  except (TypeError,ValueError,OverflowError): continue
+  rating=field(item,'memberRating'); mid=field(item,'movieId')
+  r=dict(title=title,year=year,watched=True,stamp=stamp,mid=int(mid) if mid and mid.isdigit() else None)
+  if rating:
+   try:
+    v=float(rating)
+    if 0.5<=v<=5: r['rating']=v
+   except ValueError: pass
+  recent.append(r)
+except (requests.RequestException,ET.ParseError,ValueError):
+ rss_status='unavailable'; recent=[]
+ print('Aviso: RSS indisponível; preservando histórico e publicação anterior.')
+# Export was taken on 2026-12-06 04:31 UTC. Older diary entries must not
+# overwrite the exported rating, which may have been changed after logging.
+cutoff=datetime.datetime(2026,12,6,4,31,tzinfo=datetime.timezone.utc).timestamp()
+for f in unique.values():
+ names={norm(f.get(k) or '') for k in ('title','original','source_title')}
+ candidates=[r for n in names for r in seed_index.get((n,str(f['year'])),[])]
+ state={}
+ if len(candidates)==1:
+  state={'watched':True,'stamp':cutoff}
+  if 'rating' in candidates[0]: state['rating']=candidates[0]['rating']
+ old=previous.get(f['id'],{})
+ if old.get('stamp',0)>=state.get('stamp',0): state.update(old)
+ for r in sorted(recent,key=lambda x:x['stamp']):
+  matched=r['mid']==f['id'] if r['mid'] is not None else norm(r['title']) in names and str(r['year'])==str(f['year'])
+  if matched and r['stamp']>=state.get('stamp',0):
+   state.update(watched=True,stamp=r['stamp'])
+   if 'rating' in r: state['rating']=r['rating']
+ if state: f['letterboxd']=state
+print(f"Letterboxd: {sum(bool(f.get('letterboxd')) for f in unique.values())} filmes identificados; RSS {rss_status}")
+Path('site/movies.json').write_text(json.dumps({'updated':datetime.datetime.now(datetime.timezone.utc).isoformat(),'movies':list(unique.values()),'unmatched':unmatched,'source':SOURCE,'letterboxd_status':rss_status},ensure_ascii=False),encoding='utf-8')
 print(f'{len(unique)} filmes, {len(unmatched)} não identificados')
